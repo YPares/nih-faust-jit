@@ -7,7 +7,10 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::{atomic::Ordering, Arc, RwLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, RwLock,
+    },
 };
 
 use faust_jit::{DspWidget, Zone};
@@ -59,6 +62,9 @@ struct NihFaustJitParams {
     /// Persisted Faust DSP parameter values (maps label path to value)
     #[persist = "faust-param-values"]
     faust_param_values: Arc<RwLock<HashMap<String, f32>>>,
+
+    /// Flag to prevent save_widget_values from overwriting preset values during load
+    preset_loading: Arc<AtomicBool>,
 }
 
 impl NihFaustJit {
@@ -70,6 +76,7 @@ impl NihFaustJit {
             dsp_state: Arc::clone(&self.dsp_state),
             dsp_nvoices: Arc::clone(&self.params.dsp_nvoices),
             faust_param_values: Arc::clone(&self.params.faust_param_values),
+            preset_loading: Arc::clone(&self.params.preset_loading),
             audio_file_player: Arc::clone(&self.audio_file_player),
             playback_state: Arc::clone(&self.playback_state),
         }
@@ -207,6 +214,8 @@ impl Default for NihFaustJitParams {
             dsp_nvoices: Arc::new(RwLock::new(0)),  // Default to Effect mode
 
             faust_param_values: Arc::new(RwLock::new(HashMap::new())),
+
+            preset_loading: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -277,6 +286,7 @@ impl Plugin for NihFaustJit {
         let dsp_nvoices_arc = Arc::clone(&self.params.dsp_nvoices);
         let dsp_state_arc = Arc::clone(&self.dsp_state);
         let faust_param_values_arc = Arc::clone(&self.params.faust_param_values);
+        let preset_loading_arc = Arc::clone(&self.params.preset_loading);
         let audio_file_player_arc = Arc::clone(&self.audio_file_player);
         let playback_state_arc = Arc::clone(&self.playback_state);
 
@@ -363,6 +373,8 @@ impl Plugin for NihFaustJit {
                 // write mode, and only so we can swap it with the newly loaded
                 // one:
                 *dsp_state_arc.write().unwrap() = new_dsp_state;
+                // Clear preset loading flag (even on failure, to avoid getting stuck)
+                preset_loading_arc.store(false, Ordering::SeqCst);
             }
         })
     }

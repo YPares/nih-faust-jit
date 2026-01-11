@@ -3,7 +3,10 @@ use nih_plug_egui::egui;
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::{atomic::Ordering, Arc, RwLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, RwLock,
+    },
 };
 
 use crate::{audio_file, config, presets::PresetManager, save_widget_values, DspState, DspType};
@@ -15,6 +18,7 @@ pub(crate) struct EditorArcs {
     pub(crate) dsp_state: Arc<RwLock<DspState>>,
     pub(crate) dsp_nvoices: Arc<RwLock<i32>>,
     pub(crate) faust_param_values: Arc<RwLock<HashMap<String, f32>>>,
+    pub(crate) preset_loading: Arc<AtomicBool>,
     pub(crate) audio_file_player: Arc<RwLock<audio_file::AudioFilePlayer>>,
     pub(crate) playback_state: Arc<audio_file::PlaybackState>,
 }
@@ -124,9 +128,11 @@ pub(crate) fn create_editor(
                                         let storage = arcs.faust_param_values.read().unwrap();
                                         crate::log_param_changes(widgets, &storage, "");
                                         drop(storage);
-                                        // Save widget values for persistence
-                                        let mut storage = arcs.faust_param_values.write().unwrap();
-                                        save_widget_values(widgets, &mut storage, "");
+                                        // Save widget values for persistence (skip if preset is loading)
+                                        if !arcs.preset_loading.load(Ordering::SeqCst) {
+                                            let mut storage = arcs.faust_param_values.write().unwrap();
+                                            save_widget_values(widgets, &mut storage, "");
+                                        }
                                     })
                                 });
                             }
@@ -334,6 +340,8 @@ fn top_panel_contents(
                 if let Some(preset_name) = &ed_state.selected_preset {
                     match ed_state.preset_manager.load_preset(dsp_name, preset_name) {
                         Ok(preset) => {
+                            // Set flag to prevent save_widget_values from overwriting preset
+                            arcs.preset_loading.store(true, Ordering::SeqCst);
                             // Store values to be applied
                             *arcs.faust_param_values.write().unwrap() = preset.values;
                             // Trigger reload to apply values
