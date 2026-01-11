@@ -161,12 +161,9 @@ fn draw_arc(
 // ============================================================================
 
 /// Apply scale transformation for display (bargraphs)
-fn apply_display_scale(normalized: f32, scale: &WidgetScale, unit: Option<&str>) -> f32 {
-    // dB unit gets special log treatment regardless of scale
-    if unit == Some("dB") {
-        return (normalized.max(0.0) * 9.0 + 1.0).log10();
-    }
-
+fn apply_display_scale(normalized: f32, scale: &WidgetScale, _unit: Option<&str>) -> f32 {
+    // Note: dB values are already logarithmic, so they should be displayed linearly.
+    // No special case needed for unit="dB".
     match scale {
         WidgetScale::Log => {
             // Log scale: spread out low values, compress high values
