@@ -119,6 +119,16 @@ you should set the buffer size with:
 cargo run --release -- -p 1056
 ```
 
+### Bluetooth Audio
+
+Bluetooth audio devices don't work unless the sample rate is set to 44.1kHz:
+
+```shell
+cargo run --release -- --sample-rate 44100
+```
+
+You can also set this in the UI under "Audio/MIDI Settings" and save it for future sessions.
+
 ## Installing via the Nix flake
 
 `nih_faust_jit` is also packaged with Nix. If you are not using NixOS, running the plugin (standalone or not)

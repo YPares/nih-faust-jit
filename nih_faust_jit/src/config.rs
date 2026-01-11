@@ -14,6 +14,9 @@ pub struct StandaloneConfig {
     pub input_device: Option<String>,
     /// Selected MIDI input device name (None = no MIDI)
     pub midi_input: Option<String>,
+    /// Sample rate in Hz (None = let nih_plug choose, usually 48000)
+    /// Use 44100 for Bluetooth devices which often don't support 48000
+    pub sample_rate: Option<u32>,
 }
 
 impl StandaloneConfig {

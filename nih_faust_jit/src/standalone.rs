@@ -95,6 +95,15 @@ fn main() {
         }
     }
 
+    // Add sample rate if configured and not specified on command line
+    let has_sample_rate = args.iter().any(|a| a == "--sample-rate" || a == "-s");
+    if !has_sample_rate {
+        if let Some(sr) = cfg.sample_rate {
+            args.push("--sample-rate".to_string());
+            args.push(sr.to_string());
+        }
+    }
+
     // Call the nih_plug standalone entry point with our modified args
     nih_export_standalone_with_args::<NihFaustJit, _>(args);
 }

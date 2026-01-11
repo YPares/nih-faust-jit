@@ -651,6 +651,44 @@ fn device_settings_panel(ui: &mut egui::Ui, ed_state: &mut EditorState) {
                 });
         });
 
+        // Sample rate selector
+        ui.horizontal(|ui| {
+            ui.label("Sample Rate:");
+            let current_sr = ed_state
+                .device_config
+                .sample_rate
+                .map(|sr| format!("{} Hz", sr))
+                .unwrap_or_else(|| "(Default 48000)".to_string());
+
+            egui::ComboBox::from_id_salt("sample-rate")
+                .selected_text(&current_sr)
+                .show_ui(ui, |ui| {
+                    // Default option
+                    if ui
+                        .selectable_label(
+                            ed_state.device_config.sample_rate.is_none(),
+                            "(Default 48000)",
+                        )
+                        .clicked()
+                    {
+                        ed_state.device_config.sample_rate = None;
+                        ed_state.config_modified = true;
+                    }
+                    // Common sample rates (44100 for Bluetooth compatibility)
+                    for sr in [44100u32, 48000, 88200, 96000] {
+                        let label = format!("{} Hz", sr);
+                        let is_selected = ed_state.device_config.sample_rate == Some(sr);
+                        if ui.selectable_label(is_selected, &label).clicked() {
+                            ed_state.device_config.sample_rate = Some(sr);
+                            ed_state.config_modified = true;
+                        }
+                    }
+                });
+            ui.label("(Use 44100 for Bluetooth)").on_hover_text(
+                "Many Bluetooth devices don't support 48000 Hz.\nIf you hear no audio with Bluetooth, try 44100 Hz."
+            );
+        });
+
         ui.add_space(4.0);
 
         // Save and restart info
