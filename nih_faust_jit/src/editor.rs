@@ -15,7 +15,6 @@ pub(crate) struct EditorArcs {
     pub(crate) dsp_state: Arc<RwLock<DspState>>,
     pub(crate) dsp_nvoices: Arc<RwLock<i32>>,
     pub(crate) faust_param_values: Arc<RwLock<HashMap<String, f32>>>,
-    // Audio file playback
     pub(crate) audio_file_player: Arc<RwLock<audio_file::AudioFilePlayer>>,
     pub(crate) playback_state: Arc<audio_file::PlaybackState>,
 }

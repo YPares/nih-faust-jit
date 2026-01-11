@@ -15,12 +15,58 @@ fn main() {
     let cfg = config::StandaloneConfig::load();
 
     // Build command line arguments based on config
-    let mut args: Vec<String> = std::env::args().collect();
+    let args: Vec<String> = std::env::args().collect();
+
+    // Extract positional arguments (DSP script and audio file)
+    let mut filtered_args = Vec::new();
+    let mut positional_args = Vec::new();
+    
+    let mut it = args.into_iter();
+    if let Some(exe) = it.next() {
+        filtered_args.push(exe);
+    }
+    
+    while let Some(arg) = it.next() {
+        if arg == "--debug" {
+            std::env::set_var("NIH_FAUST_JIT_DEBUG", "1");
+            continue;
+        }
+        
+        if arg.starts_with('-') {
+            let has_value = matches!(
+                arg.as_str(),
+                "--output-device" | "-o" |
+                "--input-device" | "-i" |
+                "--midi-input" | "-m" |
+                "--buffer-size" | "-b" |
+                "--sample-rate" | "-s" |
+                "--input-gain" | "-g" |
+                "--output-gain"
+            );
+            filtered_args.push(arg);
+            if has_value {
+                if let Some(val) = it.next() {
+                    filtered_args.push(val);
+                }
+            }
+        } else {
+            positional_args.push(arg);
+        }
+    }
+    
+    if let Some(dsp) = positional_args.get(0) {
+        std::env::set_var("NIH_FAUST_JIT_DSP_SCRIPT", dsp);
+    }
+    if let Some(audio) = positional_args.get(1) {
+        std::env::set_var("NIH_FAUST_JIT_AUDIO_FILE", audio);
+    }
+    
+    let mut args = filtered_args;
 
     // Only add device args if not already specified on command line
-    let has_output = args.iter().any(|a| a.starts_with("--output-device"));
-    let has_input = args.iter().any(|a| a.starts_with("--input-device"));
-    let has_midi = args.iter().any(|a| a.starts_with("--midi-input"));
+    let has_output = args.iter().any(|a| a == "--output-device" || a == "-o");
+    let has_input = args.iter().any(|a| a == "--input-device" || a == "-i");
+    let has_midi = args.iter().any(|a| a == "--midi-input" || a == "-m");
 
     // Add output device (default to system default if not configured)
     if !has_output {

@@ -66,11 +66,28 @@ To compile and package the VST3 and CLAP plugins:
 cargo xtask bundle nih_faust_jit --release
 ```
 
+### Running the Standalone
+
 Running the standalone version of the plugin is just:
 
 ```shell
 cargo run --release
 ```
+
+You can optionally provide a path to a Faust DSP script and an audio file for testing via command-line arguments:
+
+```shell
+# Load a specific DSP script on startup
+cargo run --release -- /path/to/my_effect.dsp
+
+# Load both a DSP script and an audio file for testing/playback
+cargo run --release -- /path/to/my_effect.dsp /path/to/test_loop.wav
+
+# Use with other nih-plug flags (e.g. debug mode and setting jack buffer size)
+cargo run --release -- --debug /path/to/my_effect.dsp -p 1024
+```
+
+When a DSP script is provided via the command line, it will override any previously saved session state. If an audio file is provided, it will automatically start playing in a loop upon startup.
 
 On Windows, if you are getting an error like:
 

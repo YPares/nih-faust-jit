@@ -37,6 +37,7 @@ pub struct NihFaustJit {
     // Audio file playback (standalone mode)
     audio_file_player: Arc<RwLock<audio_file::AudioFilePlayer>>,
     playback_state: Arc<audio_file::PlaybackState>,
+    debug_mode: bool,
 }
 
 #[derive(Params)]
@@ -106,6 +107,9 @@ pub(crate) fn save_widget_values<Z: Zone>(widgets: &[DspWidget<Z>], storage: &mu
 /// Log parameter changes (for debugging filter instability)
 #[allow(dead_code)]
 pub(crate) fn log_param_changes<Z: Zone>(widgets: &[DspWidget<Z>], old_values: &HashMap<String, f32>, path: &str) {
+    if std::env::var("NIH_FAUST_JIT_DEBUG").is_err() {
+        return;
+    }
     for widget in widgets {
         let widget_path = if path.is_empty() {
             widget.label().to_string()
@@ -179,6 +183,7 @@ impl Default for NihFaustJit {
                 Arc::clone(&playback_state),
             ))),
             playback_state,
+            debug_mode: std::env::var("NIH_FAUST_JIT_DEBUG").is_ok(),
         }
     }
 }
@@ -192,7 +197,7 @@ impl Default for NihFaustJitParams {
             nih_egui_state: nih_plug_egui::EguiState::from_size(800, 700),
 
             selected_paths: Arc::new(RwLock::new(SelectedPaths {
-                dsp_script: None,
+                dsp_script: std::env::var("NIH_FAUST_JIT_DSP_SCRIPT").ok().map(PathBuf::from),
                 dsp_lib_path: env!("DSP_LIBS_PATH").into(),
             })),
 
@@ -370,6 +375,18 @@ impl Plugin for NihFaustJit {
         // function if you do not need it.
         self.sample_rate
             .store(buffer_config.sample_rate, Ordering::Relaxed);
+
+        // Override DSP script if provided via command line
+        if let Ok(dsp_path) = std::env::var("NIH_FAUST_JIT_DSP_SCRIPT") {
+            let mut paths = self.params.selected_paths.write().unwrap();
+            paths.dsp_script = Some(PathBuf::from(dsp_path));
+        }
+
+        // Load audio file if provided via command line
+        if let Ok(audio_path) = std::env::var("NIH_FAUST_JIT_AUDIO_FILE") {
+            init_ctx.execute(Tasks::LoadAudioFile(PathBuf::from(audio_path)));
+        }
+
         init_ctx.execute(Tasks::ReloadDsp);
         true
     }
@@ -411,13 +428,20 @@ impl Plugin for NihFaustJit {
         let count = PROCESS_COUNT.fetch_add(1, Ordering::Relaxed);
 
         // Log every ~1 second (assuming 44100 Hz, 512 sample blocks = ~86 blocks/sec)
-        if count % 100 == 0 {
+        if self.debug_mode && count % 100 == 0 {
             let dsp_status = match &*dsp_state_guard {
                 DspState::Loaded(dsp) => format!("Loaded({} in, {} out)", dsp.info.num_inputs, dsp.info.num_outputs),
                 DspState::NoDspScript => "NoDspScript".to_string(),
                 DspState::Failed(e) => format!("Failed: {}", e),
             };
             log!(Level::Info, "process #{}: audio_filled={}, dsp={}", count, audio_file_filled, dsp_status);
+            
+            let params = self.params.faust_param_values.read().unwrap();
+            log!(Level::Info, "--- FAUST PARAMETERS ({}) ---", params.len());
+            for (path, val) in params.iter() {
+                log!(Level::Info, "  {} = {:.4}", path, val);
+            }
+            log!(Level::Info, "------------------------------");
         }
 
         if let DspState::Loaded(dsp) = &*dsp_state_guard {
@@ -459,7 +483,7 @@ impl Plugin for NihFaustJit {
             
             dsp.process_buffers(buffer.as_slice());
             
-            if log_samples {
+            if self.debug_mode && log_samples {
                 let buf = buffer.as_slice();
                 let post_sum: f32 = buf[0].iter().take(64).map(|s| s * s).sum();
                 let post_rms = (post_sum / 64.0).sqrt();
