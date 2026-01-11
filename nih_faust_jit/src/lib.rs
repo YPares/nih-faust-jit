@@ -15,6 +15,15 @@ use std::{
 
 use faust_jit::{DspWidget, Zone};
 
+/// Log at Info level only when --debug flag is set
+macro_rules! debug_log {
+    ($($arg:tt)*) => {
+        if std::env::var("NIH_FAUST_JIT_DEBUG").is_ok() {
+            log!(Level::Info, $($arg)*);
+        }
+    };
+}
+
 pub mod audio_file;
 pub mod config;
 mod editor;
@@ -327,7 +336,7 @@ impl Plugin for NihFaustJit {
                 }
             }
             Tasks::ReloadDsp => {
-                log!(Level::Debug, "Reloading DSP...");
+                debug_log!("Reloading DSP...");
                 let sample_rate = sample_rate_arc.load(Ordering::Relaxed);
                 let selected_paths = selected_paths_arc.read().unwrap();
                 let dsp_nvoices = *dsp_nvoices_arc.read().unwrap();
@@ -349,7 +358,7 @@ impl Plugin for NihFaustJit {
                                         dsp.with_widgets_mut(|widgets| {
                                             restore_widget_values(widgets, &saved_values, "");
                                         });
-                                        log!(Level::Debug, "Restored {} parameter values", saved_values.len());
+                                        debug_log!("Restored {} parameter values", saved_values.len());
                                     }
                                     DspState::Loaded(dsp)
                                 } else {
@@ -362,8 +371,7 @@ impl Plugin for NihFaustJit {
                     }
                     None => DspState::NoDspScript,
                 };
-                log!(
-                    Level::Debug,
+                debug_log!(
                     "Loaded {:?} with sample_rate={}, nvoices={} => {:?}",
                     selected_paths,
                     sample_rate,
