@@ -1,5 +1,217 @@
 use egui::{Align, Layout, Sense};
 use faust_jit::*;
+use std::time::Instant;
+
+// ============================================================================
+// Animation Framework
+// ============================================================================
+
+/// State for fade-out animations (tooltips, indicators, etc.)
+#[derive(Clone, Default)]
+struct FadeState {
+    last_trigger: Option<Instant>,
+}
+
+impl FadeState {
+    fn trigger(&mut self) {
+        self.last_trigger = Some(Instant::now());
+    }
+
+    /// Returns alpha value 0.0-1.0, or None if animation complete
+    fn alpha(&self, hold_secs: f32, fade_secs: f32) -> Option<f32> {
+        let elapsed = self.last_trigger?.elapsed().as_secs_f32();
+        if elapsed < hold_secs {
+            Some(1.0)
+        } else if elapsed < hold_secs + fade_secs {
+            Some(1.0 - (elapsed - hold_secs) / fade_secs)
+        } else {
+            None
+        }
+    }
+}
+
+// ============================================================================
+// Meter State Machine
+// ============================================================================
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum MeterColorState {
+    #[default]
+    Normal, // Green (0-80%)
+    Warn,   // Orange (80-100%)
+    Clip,   // Red (>100%)
+}
+
+#[derive(Clone, Default)]
+struct MeterState {
+    clip_frames_remaining: u8,
+    current_state: MeterColorState,
+}
+
+impl MeterState {
+    const WARN_THRESHOLD: f32 = 0.8;
+    const CLIP_HOLD_FRAMES: u8 = 10;
+
+    fn update(&mut self, normalized_value: f32) -> egui::Color32 {
+        // Check for clipping
+        if normalized_value >= 1.0 {
+            self.current_state = MeterColorState::Clip;
+            self.clip_frames_remaining = Self::CLIP_HOLD_FRAMES;
+        } else if normalized_value >= Self::WARN_THRESHOLD {
+            if self.current_state != MeterColorState::Clip {
+                self.current_state = MeterColorState::Warn;
+            }
+        }
+
+        // Decay clipping indicator
+        if self.clip_frames_remaining > 0 {
+            self.clip_frames_remaining -= 1;
+        } else if self.current_state == MeterColorState::Clip {
+            self.current_state = if normalized_value >= Self::WARN_THRESHOLD {
+                MeterColorState::Warn
+            } else {
+                MeterColorState::Normal
+            };
+        } else if self.current_state == MeterColorState::Warn
+            && normalized_value < Self::WARN_THRESHOLD
+        {
+            self.current_state = MeterColorState::Normal;
+        }
+
+        match self.current_state {
+            MeterColorState::Normal => egui::Color32::from_rgb(0, 180, 0),
+            MeterColorState::Warn => egui::Color32::from_rgb(255, 165, 0),
+            MeterColorState::Clip => egui::Color32::RED,
+        }
+    }
+}
+
+// ============================================================================
+// Drag Sensitivity
+// ============================================================================
+
+/// Returns drag sensitivity multiplier (0.1 when shift held for fine control)
+fn drag_sensitivity(ui: &egui::Ui) -> f32 {
+    if ui.input(|i| i.modifiers.shift) {
+        0.1
+    } else {
+        1.0
+    }
+}
+
+/// Full range in pixels for drag (from faustVST: 160px = full range)
+const DRAG_FULL_RANGE_PX: f32 = 160.0;
+
+// ============================================================================
+// Arc Drawing Helper
+// ============================================================================
+
+fn draw_arc(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    radius: f32,
+    start_angle: f32,
+    end_angle: f32,
+    stroke: egui::Stroke,
+) {
+    let n_points = 32;
+    let angle_range = end_angle - start_angle;
+    let points: Vec<egui::Pos2> = (0..=n_points)
+        .map(|i| {
+            let t = i as f32 / n_points as f32;
+            let angle = start_angle + t * angle_range;
+            center + egui::vec2(angle.sin() * radius, -angle.cos() * radius)
+        })
+        .collect();
+
+    for window in points.windows(2) {
+        painter.line_segment([window[0], window[1]], stroke);
+    }
+}
+
+// ============================================================================
+// Scale Helpers
+// ============================================================================
+
+/// Apply scale transformation for display (bargraphs)
+fn apply_display_scale(normalized: f32, scale: &WidgetScale, unit: Option<&str>) -> f32 {
+    // dB unit gets special log treatment regardless of scale
+    if unit == Some("dB") {
+        return (normalized.max(0.0) * 9.0 + 1.0).log10();
+    }
+
+    match scale {
+        WidgetScale::Log => {
+            // Log scale: spread out low values, compress high values
+            (normalized.max(0.001) * 999.0 + 1.0).log10() / 3.0
+        }
+        WidgetScale::Exp => {
+            // Exponential: compress low values, spread out high values
+            normalized * normalized
+        }
+        WidgetScale::Lin => normalized,
+    }
+}
+
+// ============================================================================
+// Value Tooltip
+// ============================================================================
+
+/// State for value tooltip with fade animation
+#[derive(Clone, Default)]
+struct TooltipState {
+    fade: FadeState,
+    last_value: f32,
+}
+
+fn show_value_tooltip(
+    ui: &mut egui::Ui,
+    widget_id: egui::Id,
+    value: f32,
+    unit: Option<&str>,
+    is_interacting: bool,
+    widget_rect: egui::Rect,
+) {
+    const HOLD_SECS: f32 = 0.25;
+    const FADE_SECS: f32 = 0.25;
+
+    let tooltip_id = widget_id.with("value_tooltip");
+
+    let mut state = ui
+        .ctx()
+        .memory_mut(|mem| mem.data.get_temp::<TooltipState>(tooltip_id).unwrap_or_default());
+
+    if is_interacting {
+        state.fade.trigger();
+        state.last_value = value;
+    }
+
+    let alpha = state.fade.alpha(HOLD_SECS, FADE_SECS);
+
+    ui.ctx()
+        .memory_mut(|mem| mem.data.insert_temp(tooltip_id, state.clone()));
+
+    if let Some(a) = alpha {
+        ui.ctx().request_repaint();
+
+        let text = match unit {
+            Some(u) => format!("{:.2} {}", state.last_value, u),
+            None => format!("{:.2}", state.last_value),
+        };
+
+        let tooltip_pos = widget_rect.center_top() - egui::vec2(0.0, 20.0);
+        let text_color = egui::Color32::WHITE.linear_multiply(a);
+        let bg_color = egui::Color32::from_rgba_unmultiplied(40, 40, 40, (200.0 * a) as u8);
+
+        let galley =
+            ui.painter()
+                .layout_no_wrap(text, egui::FontId::default(), text_color);
+        let rect = egui::Rect::from_center_size(tooltip_pos, galley.size() + egui::vec2(8.0, 4.0));
+        ui.painter().rect_filled(rect, 4.0, bg_color);
+        ui.painter()
+            .galley(rect.min + egui::vec2(4.0, 2.0), galley, text_color);
+    }
+}
 
 fn hgroup_header_icon(ui: &mut egui::Ui, openness: f32, response: &egui::Response) {
     let stroke = ui.style().interact(&response).fg_stroke;
@@ -157,9 +369,101 @@ fn faust_widgets_ui_rec(ui: &mut egui::Ui, widgets: &mut [DspWidget<&mut f32>], 
                         }
                     }
                     match (layout, style) {
-                        // TODO: NumParamStyle::Knob
+                        (_, NumParamStyle::Knob) => {
+                            // Knob widget: 286-degree arc (-143° to +143°)
+                            let knob_radius = 24.0;
+                            let (response, painter) = ui.allocate_painter(
+                                egui::vec2(knob_radius * 2.0 + 8.0, knob_radius * 2.0 + 8.0),
+                                Sense::click_and_drag(),
+                            );
+
+                            let center = response.rect.center();
+                            let knob_id = ui.make_persistent_id(label);
+
+                            // Normalized value 0-1
+                            let t = (**zone - *min) / (*max - *min);
+
+                            // Arc angles: -143° to +143° (286° total)
+                            const MAX_ANGLE_DEG: f32 = 143.0;
+                            let start_angle_rad = (-MAX_ANGLE_DEG).to_radians();
+                            let end_angle_rad = MAX_ANGLE_DEG.to_radians();
+                            let value_angle_rad =
+                                start_angle_rad + t * (end_angle_rad - start_angle_rad);
+
+                            let stroke_width = 4.0;
+                            let arc_radius = knob_radius - stroke_width / 2.0;
+
+                            // Draw background track (full arc)
+                            draw_arc(
+                                &painter,
+                                center,
+                                arc_radius,
+                                start_angle_rad,
+                                end_angle_rad,
+                                egui::Stroke::new(stroke_width, egui::Color32::DARK_GRAY),
+                            );
+
+                            // Draw value arc
+                            let value_color = egui::Color32::from_rgb(100, 150, 255);
+                            draw_arc(
+                                &painter,
+                                center,
+                                arc_radius,
+                                start_angle_rad,
+                                value_angle_rad,
+                                egui::Stroke::new(stroke_width, value_color),
+                            );
+
+                            // Draw center circle
+                            painter.circle_filled(
+                                center,
+                                arc_radius - stroke_width - 2.0,
+                                egui::Color32::from_gray(60),
+                            );
+
+                            // Draw pointer line
+                            let pointer_length = arc_radius - 4.0;
+                            let pointer_end = center
+                                + egui::vec2(
+                                    value_angle_rad.sin() * pointer_length,
+                                    -value_angle_rad.cos() * pointer_length,
+                                );
+                            painter.line_segment(
+                                [center, pointer_end],
+                                egui::Stroke::new(2.0, egui::Color32::WHITE),
+                            );
+
+                            // Handle drag interaction (vertical drag, 160px = full range)
+                            if response.dragged() {
+                                let delta = -response.drag_delta().y; // Negative: up increases
+                                let sensitivity = drag_sensitivity(ui);
+                                let range = *max - *min;
+                                let change = (delta * sensitivity * range) / DRAG_FULL_RANGE_PX;
+                                **zone = (**zone + change).clamp(*min, *max);
+                            }
+
+                            // Double-click to reset
+                            if response.double_clicked() {
+                                **zone = *init;
+                            }
+
+                            // Show value tooltip
+                            show_value_tooltip(
+                                ui,
+                                knob_id,
+                                **zone,
+                                unit.as_deref(),
+                                response.dragged(),
+                                response.rect,
+                            );
+
+                            // Hover tooltip with full details
+                            if let Some(txt) = tooltip {
+                                response.on_hover_text(txt.to_owned());
+                            }
+                        }
                         (_, NumParamStyle::Menu(vals)) => {
-                            egui::ComboBox::from_id_source(&*label)
+                            egui::ComboBox::from_id_salt(&*label)
                                 .selected_text(vals.options[vals.selected].0.clone())
                                 .show_ui(ui, |ui| {
                                     for (i, (k, _)) in vals.options.iter().enumerate() {
@@ -183,7 +487,7 @@ fn faust_widgets_ui_rec(ui: &mut egui::Ui, widgets: &mut [DspWidget<&mut f32>], 
                         (NumParamLayout::NumEntry, _) => {
                             ui.add(
                                 egui::DragValue::new(*zone)
-                                    .clamp_range(rng)
+                                    .range(rng)
                                     .do_if_some(unit.as_deref(), |s, unit| s.suffix(unit)),
                             );
                         }
@@ -195,7 +499,13 @@ fn faust_widgets_ui_rec(ui: &mut egui::Ui, widgets: &mut [DspWidget<&mut f32>], 
                                     .do_if(*layout == NumParamLayout::VerticalSlider, |s| {
                                         s.vertical()
                                     })
-                                    .do_if(*scale == WidgetScale::Log, |s| s.logarithmic(true)), // TODO: Deal with Exp
+                                    .do_if(*scale == WidgetScale::Log, |s| s.logarithmic(true))
+                                    .do_if(*scale == WidgetScale::Exp, |s| {
+                                        // Exponential scale: use custom formatter
+                                        // egui doesn't have native exp, but we can approximate
+                                        // by using logarithmic which gives similar perceptual behavior
+                                        s.logarithmic(true)
+                                    }),
                             );
                         }
                     };
@@ -211,14 +521,17 @@ fn faust_widgets_ui_rec(ui: &mut egui::Ui, widgets: &mut [DspWidget<&mut f32>], 
                 metadata:
                     NumMetadata {
                         unit,
-                        scale: _,
+                        scale,
                         hidden: false,
                         tooltip,
                     },
             } => {
                 let cur_val = **zone;
-                let mut t = (cur_val - *min) / (*max - *min);
+                let raw_t = (cur_val - *min) / (*max - *min);
+                // Apply scale transformation for display
+                let display_t = apply_display_scale(raw_t.clamp(0.0, 1.0), scale, unit.as_deref());
                 let unit_or_empty = unit.as_deref().unwrap_or("");
+                let meter_id = ui.make_persistent_id(&*label);
 
                 ui.vertical(|ui| {
                     let label_width = if !label.is_empty() {
@@ -233,19 +546,68 @@ fn faust_widgets_ui_rec(ui: &mut egui::Ui, widgets: &mut [DspWidget<&mut f32>], 
                         30.0
                     };
                     match (layout, style) {
-                        // TODO: NumDisplayStyle::Led
-                        (_, NumDisplayStyle::Numerical) => {
-                            ui.colored_label(
-                                clamp_and_colorize(&mut t),
-                                format!("{:.2} {}", cur_val, unit_or_empty),
+                        (_, NumDisplayStyle::Led) => {
+                            // LED widget: circular colored indicator
+                            let led_radius = 10.0;
+                            let (response, painter) = ui.allocate_painter(
+                                egui::vec2(led_radius * 2.0 + 4.0, led_radius * 2.0 + 4.0),
+                                Sense::hover(),
                             );
+
+                            let center = response.rect.center();
+
+                            // Get color from meter state machine
+                            let color = {
+                                let mut state = ui.ctx().memory_mut(|mem| {
+                                    mem.data
+                                        .get_temp::<MeterState>(meter_id)
+                                        .unwrap_or_default()
+                                });
+                                let c = state.update(raw_t);
+                                ui.ctx()
+                                    .memory_mut(|mem| mem.data.insert_temp(meter_id, state));
+                                c
+                            };
+
+                            // Draw LED with glow effect
+                            painter.circle_filled(
+                                center,
+                                led_radius + 2.0,
+                                color.linear_multiply(0.3),
+                            );
+                            painter.circle_filled(center, led_radius, color);
+                            painter.circle_stroke(
+                                center,
+                                led_radius,
+                                egui::Stroke::new(1.0, egui::Color32::DARK_GRAY),
+                            );
+
+                            // Show value on hover
+                            response.on_hover_text(format!("{:.2} {}", cur_val, unit_or_empty));
+                        }
+                        (_, NumDisplayStyle::Numerical) => {
+                            // Get color from meter state machine
+                            let color = {
+                                let mut state = ui.ctx().memory_mut(|mem| {
+                                    mem.data
+                                        .get_temp::<MeterState>(meter_id)
+                                        .unwrap_or_default()
+                                });
+                                let c = state.update(raw_t);
+                                ui.ctx()
+                                    .memory_mut(|mem| mem.data.insert_temp(meter_id, state));
+                                c
+                            };
+                            ui.colored_label(color, format!("{:.2} {}", cur_val, unit_or_empty));
                         }
                         (NumDisplayLayout::Horizontal, _) => {
                             ui.horizontal(|ui| {
                                 ui.label(format!("{:.2}", min));
-                                draw_bargraph(
+                                draw_bargraph_with_state(
                                     ui,
-                                    t,
+                                    meter_id,
+                                    display_t,
+                                    raw_t,
                                     cur_val,
                                     unit_or_empty,
                                     &NumDisplayLayout::Horizontal,
@@ -259,9 +621,11 @@ fn faust_widgets_ui_rec(ui: &mut egui::Ui, widgets: &mut [DspWidget<&mut f32>], 
                                 Layout::top_down(Align::Center),
                                 |ui| {
                                     ui.label(format!("{:.2}{}", max, unit_or_empty));
-                                    draw_bargraph(
+                                    draw_bargraph_with_state(
                                         ui,
-                                        t,
+                                        meter_id,
+                                        display_t,
+                                        raw_t,
                                         cur_val,
                                         unit_or_empty,
                                         &NumDisplayLayout::Vertical,
@@ -278,6 +642,8 @@ fn faust_widgets_ui_rec(ui: &mut egui::Ui, widgets: &mut [DspWidget<&mut f32>], 
     }
 }
 
+// Kept for reference but replaced by MeterState
+#[allow(dead_code)]
 fn clamp_and_colorize(t: &mut f32) -> egui::Color32 {
     let min_color = egui::Color32::DARK_GREEN;
     let max_color = egui::Color32::YELLOW;
@@ -293,14 +659,29 @@ fn clamp_and_colorize(t: &mut f32) -> egui::Color32 {
     }
 }
 
-fn draw_bargraph(
+/// Draw bargraph with meter state machine for color (green/orange/red with clip hold)
+fn draw_bargraph_with_state(
     ui: &mut egui::Ui,
-    mut t: f32,
+    meter_id: egui::Id,
+    display_t: f32, // Scaled value for display (after log/exp transform)
+    raw_t: f32,     // Raw normalized value for color state
     cur_val: f32,
     unit: &str,
     layout: &NumDisplayLayout,
 ) {
-    let cur_color = clamp_and_colorize(&mut t);
+    // Get color from meter state machine
+    let cur_color = {
+        let mut state = ui
+            .ctx()
+            .memory_mut(|mem| mem.data.get_temp::<MeterState>(meter_id).unwrap_or_default());
+        let c = state.update(raw_t);
+        ui.ctx()
+            .memory_mut(|mem| mem.data.insert_temp(meter_id, state));
+        c
+    };
+
+    // Clamp display value for rendering
+    let t = display_t.clamp(0.0, 1.0);
 
     let max_size = match layout {
         NumDisplayLayout::Horizontal => egui::vec2(80.0, 20.0),
@@ -320,7 +701,7 @@ fn draw_bargraph(
         ),
     };
 
-    let rounding = egui::Rounding::same(3.0);
+    let rounding = egui::CornerRadius::same(3);
     painter.rect_filled(
         egui::Rect::from_min_max(
             egui::pos2(rsp.rect.min.x, top_pos),
@@ -336,9 +717,10 @@ fn draw_bargraph(
             width: 2.0,
             color: ui.style().interact(&rsp).fg_stroke.color,
         },
+        egui::StrokeKind::Outside,
     );
 
-    rsp.on_hover_text(format!("{} {}", cur_val, unit));
+    rsp.on_hover_text(format!("{:.2} {}", cur_val, unit));
 }
 
 fn lerp_colors(min: egui::Color32, max: egui::Color32, t: f32) -> egui::Color32 {

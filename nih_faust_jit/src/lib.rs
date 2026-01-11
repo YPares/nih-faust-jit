@@ -5,11 +5,15 @@ use nih_plug::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::{atomic::Ordering, Arc, RwLock},
 };
 
+use faust_jit::{DspWidget, Zone};
+
 mod editor;
+pub mod presets;
 
 #[derive(Debug)]
 enum DspState {
@@ -43,6 +47,10 @@ struct NihFaustJitParams {
 
     #[persist = "dsp-nvoices"]
     dsp_nvoices: Arc<RwLock<i32>>,
+
+    /// Persisted Faust DSP parameter values (maps label path to value)
+    #[persist = "faust-param-values"]
+    faust_param_values: Arc<RwLock<HashMap<String, f32>>>,
 }
 
 impl NihFaustJit {
@@ -53,6 +61,67 @@ impl NihFaustJit {
             selected_paths: Arc::clone(&self.params.selected_paths),
             dsp_state: Arc::clone(&self.dsp_state),
             dsp_nvoices: Arc::clone(&self.params.dsp_nvoices),
+            faust_param_values: Arc::clone(&self.params.faust_param_values),
+        }
+    }
+}
+
+// ============================================================================
+// Parameter Persistence Helpers
+// ============================================================================
+
+/// Recursively save widget values to a HashMap
+pub(crate) fn save_widget_values<Z: Zone>(widgets: &[DspWidget<Z>], storage: &mut HashMap<String, f32>, path: &str) {
+    for widget in widgets {
+        let widget_path = if path.is_empty() {
+            widget.label().to_string()
+        } else {
+            format!("{}/{}", path, widget.label())
+        };
+
+        match widget {
+            DspWidget::NumParam { zone, .. } => {
+                storage.insert(widget_path, zone.cur_value());
+            }
+            DspWidget::BoolParam { zone, .. } => {
+                storage.insert(widget_path, zone.cur_value());
+            }
+            DspWidget::Box { inner, .. } => {
+                save_widget_values(inner, storage, &widget_path);
+            }
+            DspWidget::NumDisplay { .. } => {
+                // Displays are read-only, don't save
+            }
+        }
+    }
+}
+
+/// Recursively restore widget values from a HashMap
+fn restore_widget_values(widgets: &mut [DspWidget<&mut f32>], saved: &HashMap<String, f32>, path: &str) {
+    for widget in widgets {
+        let widget_path = if path.is_empty() {
+            widget.label().to_string()
+        } else {
+            format!("{}/{}", path, widget.label())
+        };
+
+        match widget {
+            DspWidget::NumParam { zone, min, max, .. } => {
+                if let Some(&value) = saved.get(&widget_path) {
+                    **zone = value.clamp(*min, *max);
+                }
+            }
+            DspWidget::BoolParam { zone, .. } => {
+                if let Some(&value) = saved.get(&widget_path) {
+                    **zone = value;
+                }
+            }
+            DspWidget::Box { inner, .. } => {
+                restore_widget_values(inner, saved, &widget_path);
+            }
+            DspWidget::NumDisplay { .. } => {
+                // Displays are read-only, don't restore
+            }
         }
     }
 }
@@ -81,6 +150,8 @@ impl Default for NihFaustJitParams {
             })),
 
             dsp_nvoices: Arc::new(RwLock::new(-1)),
+
+            faust_param_values: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 }
@@ -149,6 +220,7 @@ impl Plugin for NihFaustJit {
         let selected_paths_arc = Arc::clone(&self.params.selected_paths);
         let dsp_nvoices_arc = Arc::clone(&self.params.dsp_nvoices);
         let dsp_state_arc = Arc::clone(&self.dsp_state);
+        let faust_param_values_arc = Arc::clone(&self.params.faust_param_values);
 
         let cache_folder = env!("LLVM_CACHE_FOLDER"); // Build-time env var
         let opt_cache = if cache_folder.is_empty() {
@@ -175,6 +247,14 @@ impl Plugin for NihFaustJit {
                             Err(msg) => DspState::Failed(msg),
                             Ok(dsp) => {
                                 if dsp.info.num_inputs <= 2 && dsp.info.num_outputs <= 2 {
+                                    // Restore saved parameter values
+                                    let saved_values = faust_param_values_arc.read().unwrap();
+                                    if !saved_values.is_empty() {
+                                        dsp.with_widgets_mut(|widgets| {
+                                            restore_widget_values(widgets, &saved_values, "");
+                                        });
+                                        log!(Level::Debug, "Restored {} parameter values", saved_values.len());
+                                    }
                                     DspState::Loaded(dsp)
                                 } else {
                                     DspState::Failed(
