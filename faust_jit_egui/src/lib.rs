@@ -257,6 +257,7 @@ fn faust_widgets_ui_rec(ui: &mut egui::Ui, widgets: &mut [DspWidget<&mut f32>], 
                 layout: BoxLayout::Tab { selected },
                 label,
                 inner,
+                ..
             } => {
                 let id = ui.make_persistent_id(&label);
                 egui::collapsing_header::CollapsingState::load_with_default_open(
@@ -282,6 +283,7 @@ fn faust_widgets_ui_rec(ui: &mut egui::Ui, widgets: &mut [DspWidget<&mut f32>], 
                 layout, // Not a Tab
                 label,
                 inner,
+                ..
             } => {
                 let egui_layout = match layout {
                     BoxLayout::Horizontal => Layout::left_to_right(Align::Min),
@@ -308,6 +310,7 @@ fn faust_widgets_ui_rec(ui: &mut egui::Ui, widgets: &mut [DspWidget<&mut f32>], 
                 zone,
                 hidden: false,
                 tooltip,
+                ..
             } => {
                 let resp = match layout {
                     BoolParamLayout::Held => {
@@ -353,6 +356,7 @@ fn faust_widgets_ui_rec(ui: &mut egui::Ui, widgets: &mut [DspWidget<&mut f32>], 
                         scale,
                         hidden: false,
                         tooltip,
+                        ..
                     },
             } => {
                 let rng = std::ops::RangeInclusive::new(*min, *max);
@@ -524,6 +528,7 @@ fn faust_widgets_ui_rec(ui: &mut egui::Ui, widgets: &mut [DspWidget<&mut f32>], 
                         scale,
                         hidden: false,
                         tooltip,
+                        ..
                     },
             } => {
                 let cur_val = **zone;
