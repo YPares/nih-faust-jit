@@ -12,6 +12,8 @@ use std::{
 
 use faust_jit::{DspWidget, Zone};
 
+pub mod audio_file;
+pub mod config;
 mod editor;
 pub mod presets;
 
@@ -32,6 +34,9 @@ pub struct NihFaustJit {
     sample_rate: Arc<AtomicF32>,
     params: Arc<NihFaustJitParams>,
     dsp_state: Arc<RwLock<DspState>>,
+    // Audio file playback (standalone mode)
+    audio_file_player: Arc<RwLock<audio_file::AudioFilePlayer>>,
+    playback_state: Arc<audio_file::PlaybackState>,
 }
 
 #[derive(Params)]
@@ -62,6 +67,8 @@ impl NihFaustJit {
             dsp_state: Arc::clone(&self.dsp_state),
             dsp_nvoices: Arc::clone(&self.params.dsp_nvoices),
             faust_param_values: Arc::clone(&self.params.faust_param_values),
+            audio_file_player: Arc::clone(&self.audio_file_player),
+            playback_state: Arc::clone(&self.playback_state),
         }
     }
 }
@@ -92,6 +99,41 @@ pub(crate) fn save_widget_values<Z: Zone>(widgets: &[DspWidget<Z>], storage: &mu
             DspWidget::NumDisplay { .. } => {
                 // Displays are read-only, don't save
             }
+        }
+    }
+}
+
+/// Log parameter changes (for debugging filter instability)
+#[allow(dead_code)]
+pub(crate) fn log_param_changes<Z: Zone>(widgets: &[DspWidget<Z>], old_values: &HashMap<String, f32>, path: &str) {
+    for widget in widgets {
+        let widget_path = if path.is_empty() {
+            widget.label().to_string()
+        } else {
+            format!("{}/{}", path, widget.label())
+        };
+
+        match widget {
+            DspWidget::NumParam { zone, .. } => {
+                let new_val = zone.cur_value();
+                if let Some(&old_val) = old_values.get(&widget_path) {
+                    if (new_val - old_val).abs() > 0.001 {
+                        log!(Level::Info, "PARAM CHANGE: {} = {} -> {}", widget_path, old_val, new_val);
+                    }
+                }
+            }
+            DspWidget::BoolParam { zone, .. } => {
+                let new_val = zone.cur_value();
+                if let Some(&old_val) = old_values.get(&widget_path) {
+                    if (new_val - old_val).abs() > 0.001 {
+                        log!(Level::Info, "PARAM CHANGE: {} = {} -> {}", widget_path, old_val, new_val);
+                    }
+                }
+            }
+            DspWidget::Box { inner, .. } => {
+                log_param_changes(inner, old_values, &widget_path);
+            }
+            DspWidget::NumDisplay { .. } => {}
         }
     }
 }
@@ -128,10 +170,15 @@ fn restore_widget_values(widgets: &mut [DspWidget<&mut f32>], saved: &HashMap<St
 
 impl Default for NihFaustJit {
     fn default() -> Self {
+        let playback_state = Arc::new(audio_file::PlaybackState::new());
         Self {
             sample_rate: Arc::new(AtomicF32::new(0.0)),
             params: Arc::new(NihFaustJitParams::default()),
             dsp_state: Arc::new(RwLock::new(DspState::NoDspScript)),
+            audio_file_player: Arc::new(RwLock::new(audio_file::AudioFilePlayer::new(
+                Arc::clone(&playback_state),
+            ))),
+            playback_state,
         }
     }
 }
@@ -149,7 +196,7 @@ impl Default for NihFaustJitParams {
                 dsp_lib_path: env!("DSP_LIBS_PATH").into(),
             })),
 
-            dsp_nvoices: Arc::new(RwLock::new(-1)),
+            dsp_nvoices: Arc::new(RwLock::new(0)),  // Default to Effect mode
 
             faust_param_values: Arc::new(RwLock::new(HashMap::new())),
         }
@@ -158,6 +205,7 @@ impl Default for NihFaustJitParams {
 
 pub enum Tasks {
     ReloadDsp,
+    LoadAudioFile(PathBuf),
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy, strum_macros::EnumIter)]
@@ -221,6 +269,8 @@ impl Plugin for NihFaustJit {
         let dsp_nvoices_arc = Arc::clone(&self.params.dsp_nvoices);
         let dsp_state_arc = Arc::clone(&self.dsp_state);
         let faust_param_values_arc = Arc::clone(&self.params.faust_param_values);
+        let audio_file_player_arc = Arc::clone(&self.audio_file_player);
+        let playback_state_arc = Arc::clone(&self.playback_state);
 
         let cache_folder = env!("LLVM_CACHE_FOLDER"); // Build-time env var
         let opt_cache = if cache_folder.is_empty() {
@@ -231,6 +281,33 @@ impl Plugin for NihFaustJit {
         };
 
         Box::new(move |task| match task {
+            Tasks::LoadAudioFile(path) => {
+                let target_sr = sample_rate_arc.load(Ordering::Relaxed) as u32;
+                log!(Level::Info, "Loading audio file: {:?} (target SR: {})", path, target_sr);
+                match audio_file::load_audio_file(&path, target_sr) {
+                    Ok(decoded) => {
+                        log!(
+                            Level::Info,
+                            "Loaded {} ({} channels, {} frames, {} Hz -> {} Hz)",
+                            path.display(),
+                            decoded.num_channels,
+                            decoded.total_frames,
+                            decoded.original_sample_rate,
+                            decoded.sample_rate
+                        );
+                        let player = audio_file_player_arc.read().unwrap();
+                        player.set_audio(decoded);
+                        // Auto-play on load with looping enabled
+                        playback_state_arc.position.store(0, Ordering::Relaxed);
+                        playback_state_arc.looping.store(true, Ordering::Relaxed);
+                        playback_state_arc.playing.store(true, Ordering::Relaxed);
+                        log!(Level::Info, "Auto-play enabled for loaded audio file");
+                    }
+                    Err(e) => {
+                        log!(Level::Error, "Failed to load audio file: {}", e);
+                    }
+                }
+            }
             Tasks::ReloadDsp => {
                 let sample_rate = sample_rate_arc.load(Ordering::Relaxed);
                 let selected_paths = selected_paths_arc.read().unwrap();
@@ -316,7 +393,34 @@ impl Plugin for NihFaustJit {
         _aux: &mut AuxiliaryBuffers,
         process_ctx: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
-        if let DspState::Loaded(dsp) = &*self.dsp_state.read().unwrap() {
+        // Audio file playback: fill input buffer from loaded audio file
+        let audio_file_filled = if let Ok(player) = self.audio_file_player.try_read() {
+            if let Some(audio) = player.get_audio_for_playback() {
+                audio_file::fill_buffer_from_audio(&audio, &self.playback_state, buffer.as_slice())
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        let dsp_state_guard = self.dsp_state.read().unwrap();
+
+        // Debug: Log when both audio file is playing AND DSP is loaded
+        static PROCESS_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let count = PROCESS_COUNT.fetch_add(1, Ordering::Relaxed);
+
+        // Log every ~1 second (assuming 44100 Hz, 512 sample blocks = ~86 blocks/sec)
+        if count % 100 == 0 {
+            let dsp_status = match &*dsp_state_guard {
+                DspState::Loaded(dsp) => format!("Loaded({} in, {} out)", dsp.info.num_inputs, dsp.info.num_outputs),
+                DspState::NoDspScript => "NoDspScript".to_string(),
+                DspState::Failed(e) => format!("Failed: {}", e),
+            };
+            log!(Level::Info, "process #{}: audio_filled={}, dsp={}", count, audio_file_filled, dsp_status);
+        }
+
+        if let DspState::Loaded(dsp) = &*dsp_state_guard {
             // Handling transport & clock:
             let tp = process_ctx.transport();
             let opt_clock_data = match (tp.tempo, tp.pos_samples()) {
@@ -339,7 +443,41 @@ impl Plugin for NihFaustJit {
             }
 
             // Processing audio buffers:
+            // Note: For mono DSPs (1 in, 1 out), only buffer[0] is processed
+            
+            // DEBUG: Log sample values before and after DSP processing
+            let log_samples = count % 100 == 50; // Log different blocks than status logs
+            let pre_rms = if log_samples {
+                let buf = buffer.as_slice();
+                let sum: f32 = buf[0].iter().take(64).map(|s| s * s).sum();
+                (sum / 64.0).sqrt()
+            } else { 0.0 };
+            let pre_samples = if log_samples {
+                let buf = buffer.as_slice();
+                format!("{:.4}, {:.4}, {:.4}", buf[0].get(0).unwrap_or(&0.0), buf[0].get(1).unwrap_or(&0.0), buf[0].get(2).unwrap_or(&0.0))
+            } else { String::new() };
+            
             dsp.process_buffers(buffer.as_slice());
+            
+            if log_samples {
+                let buf = buffer.as_slice();
+                let post_sum: f32 = buf[0].iter().take(64).map(|s| s * s).sum();
+                let post_rms = (post_sum / 64.0).sqrt();
+                let post_samples = format!("{:.4}, {:.4}, {:.4}", buf[0].get(0).unwrap_or(&0.0), buf[0].get(1).unwrap_or(&0.0), buf[0].get(2).unwrap_or(&0.0));
+                log!(Level::Info, "DSP: pre_rms={:.6}, post_rms={:.6}, pre=[{}], post=[{}]", 
+                    pre_rms, post_rms, pre_samples, post_samples);
+            }
+            
+            // For mono DSPs: copy processed left channel to right channel
+            let is_mono_dsp = dsp.info.num_inputs <= 1 && dsp.info.num_outputs <= 1;
+            if is_mono_dsp && buffer.channels() >= 2 {
+                let buf_slice = buffer.as_slice();
+                if buf_slice.len() >= 2 {
+                    for i in 0..buf_slice[0].len() {
+                        buf_slice[1][i] = buf_slice[0][i];
+                    }
+                }
+            }
         }
         // Applying Gain parameter:
         for channel_samples in buffer.iter_samples() {

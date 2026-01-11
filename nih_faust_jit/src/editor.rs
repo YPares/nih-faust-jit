@@ -3,10 +3,10 @@ use nih_plug_egui::egui;
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::{Arc, RwLock},
+    sync::{atomic::Ordering, Arc, RwLock},
 };
 
-use crate::{presets::PresetManager, save_widget_values, DspState, DspType};
+use crate::{audio_file, config, presets::PresetManager, save_widget_values, DspState, DspType};
 
 /// Data shared between the plugin and the GUI thread
 pub(crate) struct EditorArcs {
@@ -15,6 +15,9 @@ pub(crate) struct EditorArcs {
     pub(crate) dsp_state: Arc<RwLock<DspState>>,
     pub(crate) dsp_nvoices: Arc<RwLock<i32>>,
     pub(crate) faust_param_values: Arc<RwLock<HashMap<String, f32>>>,
+    // Audio file playback
+    pub(crate) audio_file_player: Arc<RwLock<audio_file::AudioFilePlayer>>,
+    pub(crate) playback_state: Arc<audio_file::PlaybackState>,
 }
 
 /// Data owned only by the GUI thread
@@ -23,6 +26,8 @@ struct EditorState {
     pending_script_path: Arc<RwLock<Option<PathBuf>>>,
     /// Pending file dialog result for lib path
     pending_lib_path: Arc<RwLock<Option<PathBuf>>>,
+    /// Pending audio file dialog result
+    pending_audio_file: Arc<RwLock<Option<PathBuf>>>,
     /// Preset manager
     preset_manager: PresetManager,
     /// Current preset name being entered for saving
@@ -33,6 +38,18 @@ struct EditorState {
     cached_presets: Vec<String>,
     /// DSP name for which presets are cached
     cached_dsp_name: Option<String>,
+    /// Cached audio input devices
+    audio_inputs: Vec<String>,
+    /// Cached audio output devices
+    audio_outputs: Vec<String>,
+    /// Cached MIDI input devices
+    midi_inputs: Vec<String>,
+    /// Current device configuration
+    device_config: config::StandaloneConfig,
+    /// Whether device lists have been enumerated
+    devices_enumerated: bool,
+    /// Whether config has been modified (needs restart to apply)
+    config_modified: bool,
 }
 
 impl Default for EditorState {
@@ -40,11 +57,18 @@ impl Default for EditorState {
         Self {
             pending_script_path: Arc::new(RwLock::new(None)),
             pending_lib_path: Arc::new(RwLock::new(None)),
+            pending_audio_file: Arc::new(RwLock::new(None)),
             preset_manager: PresetManager::new(),
             save_preset_name: String::new(),
             selected_preset: None,
             cached_presets: Vec::new(),
             cached_dsp_name: None,
+            audio_inputs: Vec::new(),
+            audio_outputs: Vec::new(),
+            midi_inputs: Vec::new(),
+            device_config: config::StandaloneConfig::load(),
+            devices_enumerated: false,
+            config_modified: false,
         }
     }
 }
@@ -91,6 +115,10 @@ pub(crate) fn create_editor(
                                 egui::Frame::default().outer_margin(margin).show(ui, |ui| {
                                     dsp.with_widgets_mut(|widgets| {
                                         faust_jit_egui::faust_widgets_ui(ui, widgets);
+                                        // Log parameter changes for debugging
+                                        let storage = arcs.faust_param_values.read().unwrap();
+                                        crate::log_param_changes(widgets, &storage, "");
+                                        drop(storage);
                                         // Save widget values for persistence
                                         let mut storage = arcs.faust_param_values.write().unwrap();
                                         save_widget_values(widgets, &mut storage, "");
@@ -119,6 +147,11 @@ fn check_pending_dialogs(
     // Check for pending lib path
     if let Some(path) = ed_state.pending_lib_path.write().unwrap().take() {
         arcs.selected_paths.write().unwrap().dsp_lib_path = path;
+    }
+
+    // Check for pending audio file
+    if let Some(path) = ed_state.pending_audio_file.write().unwrap().take() {
+        async_executor.execute_background(crate::Tasks::LoadAudioFile(path));
     }
 }
 
@@ -352,4 +385,266 @@ fn top_panel_contents(
             }
         });
     }
+
+    // Audio file input section
+    ui.separator();
+    audio_file_panel(ui, arcs, ed_state);
+
+    // Device settings section
+    ui.separator();
+    device_settings_panel(ui, ed_state);
+}
+
+/// Audio file playback panel for standalone mode
+fn audio_file_panel(
+    ui: &mut egui::Ui,
+    arcs: &EditorArcs,
+    ed_state: &mut EditorState,
+) {
+    ui.collapsing("Audio File Input", |ui| {
+        // Current file display
+        let player = arcs.audio_file_player.read().unwrap();
+        let audio_info = player.get_audio_info();
+        drop(player);
+
+        let (has_audio, total_frames, sample_rate) = match &audio_info {
+            Some(audio) => {
+                let filename = audio
+                    .file_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Unknown");
+                ui.label(format!("File: {}", filename));
+                if audio.original_sample_rate != audio.sample_rate {
+                    ui.label(format!(
+                        "Resampled: {} Hz -> {} Hz",
+                        audio.original_sample_rate, audio.sample_rate
+                    ));
+                }
+                (true, audio.total_frames, audio.sample_rate)
+            }
+            None => {
+                ui.label("No audio file loaded");
+                (false, 0, 48000)
+            }
+        };
+
+        // Check if DSP is loaded
+        let dsp_loaded = matches!(&*arcs.dsp_state.read().unwrap(), DspState::Loaded(_));
+        
+        // Load button - disabled if no DSP loaded
+        let load_btn = egui::Button::new("Load Audio File");
+        let load_response = ui.add_enabled(dsp_loaded, load_btn);
+        
+        if !dsp_loaded {
+            ui.colored_label(egui::Color32::YELLOW, "⚠ Load a DSP script first");
+        }
+        
+        if load_response.clicked() {
+            let pending = Arc::clone(&ed_state.pending_audio_file);
+            std::thread::spawn(move || {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Audio Files", &["wav", "mp3", "flac", "ogg", "m4a", "aac"])
+                    .pick_file()
+                {
+                    *pending.write().unwrap() = Some(path);
+                }
+            });
+        }
+
+        if has_audio {
+            // Transport controls
+            ui.horizontal(|ui| {
+                let playing = arcs.playback_state.playing.load(Ordering::Relaxed);
+
+                // Play/Pause toggle
+                let play_label = if playing { "Pause" } else { "Play" };
+                if ui.button(play_label).clicked() {
+                    arcs.playback_state.playing.store(!playing, Ordering::Relaxed);
+                }
+
+                // Stop (reset to beginning)
+                if ui.button("Stop").clicked() {
+                    arcs.playback_state.playing.store(false, Ordering::Relaxed);
+                    arcs.playback_state.position.store(0, Ordering::Relaxed);
+                }
+
+                // Loop toggle
+                let mut looping = arcs.playback_state.looping.load(Ordering::Relaxed);
+                if ui.checkbox(&mut looping, "Loop").changed() {
+                    arcs.playback_state.looping.store(looping, Ordering::Relaxed);
+                }
+            });
+
+            // Position display and scrubber
+            let pos = arcs.playback_state.position.load(Ordering::Relaxed);
+            let sr = sample_rate as f64;
+            let pos_secs = pos as f64 / sr;
+            let total_secs = total_frames as f64 / sr;
+
+            ui.horizontal(|ui| {
+                ui.label(format!(
+                    "{} / {}",
+                    audio_file::format_duration(pos_secs),
+                    audio_file::format_duration(total_secs)
+                ));
+            });
+
+            // Position slider
+            let mut pos_f = if total_frames > 0 {
+                pos as f32 / total_frames as f32
+            } else {
+                0.0
+            };
+            if ui
+                .add(egui::Slider::new(&mut pos_f, 0.0..=1.0).show_value(false))
+                .changed()
+            {
+                let new_pos = (pos_f * total_frames as f32) as u64;
+                arcs.playback_state.position.store(new_pos, Ordering::Relaxed);
+            }
+        }
+    });
+}
+
+/// Device settings panel for standalone mode
+fn device_settings_panel(ui: &mut egui::Ui, ed_state: &mut EditorState) {
+    ui.collapsing("Audio/MIDI Settings", |ui| {
+        // Enumerate devices on first open
+        if !ed_state.devices_enumerated {
+            let (inputs, outputs) = config::enumerate_audio_devices();
+            ed_state.audio_inputs = inputs;
+            ed_state.audio_outputs = outputs;
+            ed_state.midi_inputs = config::enumerate_midi_inputs();
+            ed_state.devices_enumerated = true;
+        }
+
+        // Refresh button
+        if ui.button("Refresh Devices").clicked() {
+            let (inputs, outputs) = config::enumerate_audio_devices();
+            ed_state.audio_inputs = inputs;
+            ed_state.audio_outputs = outputs;
+            ed_state.midi_inputs = config::enumerate_midi_inputs();
+        }
+
+        ui.add_space(4.0);
+
+        // Output device selector
+        ui.horizontal(|ui| {
+            ui.label("Output:");
+            let current_output = ed_state
+                .device_config
+                .output_device
+                .clone()
+                .unwrap_or_else(|| "(Default)".to_string());
+
+            egui::ComboBox::from_id_salt("output-device")
+                .selected_text(&current_output)
+                .show_ui(ui, |ui| {
+                    // Default option
+                    if ui
+                        .selectable_label(
+                            ed_state.device_config.output_device.is_none(),
+                            "(Default)",
+                        )
+                        .clicked()
+                    {
+                        ed_state.device_config.output_device = None;
+                        ed_state.config_modified = true;
+                    }
+                    // Available devices
+                    for device in &ed_state.audio_outputs {
+                        let is_selected = ed_state.device_config.output_device.as_ref() == Some(device);
+                        if ui.selectable_label(is_selected, device).clicked() {
+                            ed_state.device_config.output_device = Some(device.clone());
+                            ed_state.config_modified = true;
+                        }
+                    }
+                });
+        });
+
+        // Input device selector
+        ui.horizontal(|ui| {
+            ui.label("Input:");
+            let current_input = ed_state
+                .device_config
+                .input_device
+                .clone()
+                .unwrap_or_else(|| "(None)".to_string());
+
+            egui::ComboBox::from_id_salt("input-device")
+                .selected_text(&current_input)
+                .show_ui(ui, |ui| {
+                    // None option
+                    if ui
+                        .selectable_label(
+                            ed_state.device_config.input_device.is_none(),
+                            "(None)",
+                        )
+                        .clicked()
+                    {
+                        ed_state.device_config.input_device = None;
+                        ed_state.config_modified = true;
+                    }
+                    // Available devices
+                    for device in &ed_state.audio_inputs {
+                        let is_selected = ed_state.device_config.input_device.as_ref() == Some(device);
+                        if ui.selectable_label(is_selected, device).clicked() {
+                            ed_state.device_config.input_device = Some(device.clone());
+                            ed_state.config_modified = true;
+                        }
+                    }
+                });
+        });
+
+        // MIDI input selector
+        ui.horizontal(|ui| {
+            ui.label("MIDI In:");
+            let current_midi = ed_state
+                .device_config
+                .midi_input
+                .clone()
+                .unwrap_or_else(|| "(None)".to_string());
+
+            egui::ComboBox::from_id_salt("midi-input")
+                .selected_text(&current_midi)
+                .show_ui(ui, |ui| {
+                    // None option
+                    if ui
+                        .selectable_label(ed_state.device_config.midi_input.is_none(), "(None)")
+                        .clicked()
+                    {
+                        ed_state.device_config.midi_input = None;
+                        ed_state.config_modified = true;
+                    }
+                    // Available devices
+                    for device in &ed_state.midi_inputs {
+                        let is_selected = ed_state.device_config.midi_input.as_ref() == Some(device);
+                        if ui.selectable_label(is_selected, device).clicked() {
+                            ed_state.device_config.midi_input = Some(device.clone());
+                            ed_state.config_modified = true;
+                        }
+                    }
+                });
+        });
+
+        ui.add_space(4.0);
+
+        // Save and restart info
+        if ed_state.config_modified {
+            ui.horizontal(|ui| {
+                if ui.button("Save Settings").clicked() {
+                    if let Err(e) = ed_state.device_config.save() {
+                        nih_plug::log::log!(nih_plug::log::Level::Error, "Failed to save config: {}", e);
+                    } else {
+                        ed_state.config_modified = false;
+                    }
+                }
+                ui.colored_label(
+                    egui::Color32::YELLOW,
+                    "Restart app to apply device changes",
+                );
+            });
+        }
+    });
 }

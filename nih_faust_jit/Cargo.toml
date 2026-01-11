@@ -31,3 +31,14 @@ strum = "*"
 strum_macros = "*"
 open = "5"
 directories = "5"
+
+# Audio file playback (standalone)
+symphonia = { version = "0.5", default-features = false, features = ["wav", "mp3", "flac", "pcm", "isomp4", "aac"] }
+rubato = "0.15"
+
+# Device enumeration (standalone)
+cpal = "0.15"
+midir = "0.10"
+
+# Signal handling (standalone)
+ctrlc = "3"
