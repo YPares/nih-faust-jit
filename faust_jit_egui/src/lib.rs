@@ -42,22 +42,42 @@ enum MeterColorState {
     Clip,   // Red (>100%)
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct MeterState {
     clip_frames_remaining: u8,
     current_state: MeterColorState,
+    peak_hold: f32,      // Peak value with decay
+}
+
+impl Default for MeterState {
+    fn default() -> Self {
+        Self {
+            clip_frames_remaining: 0,
+            current_state: MeterColorState::Normal,
+            peak_hold: 0.0,
+        }
+    }
 }
 
 impl MeterState {
     const WARN_THRESHOLD: f32 = 0.8;
     const CLIP_HOLD_FRAMES: u8 = 10;
+    const DECAY_RATE: f32 = 0.95; // Decay multiplier per frame
 
     fn update(&mut self, normalized_value: f32) -> egui::Color32 {
-        // Check for clipping
-        if normalized_value >= 1.0 {
+        // Peak hold with decay
+        if normalized_value > self.peak_hold {
+            self.peak_hold = normalized_value;
+        } else {
+            // Gradual decay
+            self.peak_hold *= Self::DECAY_RATE;
+        }
+
+        // Check for clipping based on peak hold
+        if self.peak_hold >= 1.0 {
             self.current_state = MeterColorState::Clip;
             self.clip_frames_remaining = Self::CLIP_HOLD_FRAMES;
-        } else if normalized_value >= Self::WARN_THRESHOLD {
+        } else if self.peak_hold >= Self::WARN_THRESHOLD {
             if self.current_state != MeterColorState::Clip {
                 self.current_state = MeterColorState::Warn;
             }
@@ -67,13 +87,13 @@ impl MeterState {
         if self.clip_frames_remaining > 0 {
             self.clip_frames_remaining -= 1;
         } else if self.current_state == MeterColorState::Clip {
-            self.current_state = if normalized_value >= Self::WARN_THRESHOLD {
+            self.current_state = if self.peak_hold >= Self::WARN_THRESHOLD {
                 MeterColorState::Warn
             } else {
                 MeterColorState::Normal
             };
         } else if self.current_state == MeterColorState::Warn
-            && normalized_value < Self::WARN_THRESHOLD
+            && self.peak_hold < Self::WARN_THRESHOLD
         {
             self.current_state = MeterColorState::Normal;
         }
@@ -83,6 +103,10 @@ impl MeterState {
             MeterColorState::Warn => egui::Color32::from_rgb(255, 165, 0),
             MeterColorState::Clip => egui::Color32::RED,
         }
+    }
+
+    fn get_display_value(&self) -> f32 {
+        self.peak_hold
     }
 }
 
@@ -674,19 +698,34 @@ fn draw_bargraph_with_state(
     unit: &str,
     layout: &NumDisplayLayout,
 ) {
-    // Get color from meter state machine
-    let cur_color = {
+    // Update meter state for clip hold indicator and smoothed peak
+    let (clip_hold, smoothed_raw) = {
         let mut state = ui
             .ctx()
             .memory_mut(|mem| mem.data.get_temp::<MeterState>(meter_id).unwrap_or_default());
-        let c = state.update(raw_t);
+        state.update(raw_t);
+        let hold = state.clip_frames_remaining > 0;
+        let peak = state.get_display_value();
         ui.ctx()
             .memory_mut(|mem| mem.data.insert_temp(meter_id, state));
-        c
+        (hold, peak)
     };
 
-    // Clamp display value for rendering
-    let t = display_t.clamp(0.0, 1.0);
+    // Use smoothed value - scale it the same way display_t was scaled
+    // by interpolating between the original display_t and what it would be with smoothed value
+    let t = if raw_t > 0.0 {
+        (display_t * smoothed_raw / raw_t).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    // VU meter color thresholds
+    const GREEN_END: f32 = 0.7;
+    const ORANGE_END: f32 = 0.9;
+
+    let green = egui::Color32::from_rgb(80, 200, 120);
+    let orange = egui::Color32::from_rgb(255, 180, 0);
+    let red = egui::Color32::from_rgb(255, 80, 80);
 
     let max_size = match layout {
         NumDisplayLayout::Horizontal => egui::vec2(80.0, 20.0),
@@ -694,27 +733,137 @@ fn draw_bargraph_with_state(
     };
 
     let (rsp, painter) = ui.allocate_painter(max_size, Sense::hover());
-
-    let (right_pos, top_pos) = match layout {
-        NumDisplayLayout::Horizontal => (
-            (1.0 - t) * rsp.rect.min.x + t * rsp.rect.max.x,
-            rsp.rect.min.y,
-        ),
-        NumDisplayLayout::Vertical => (
-            rsp.rect.max.x,
-            (1.0 - t) * rsp.rect.max.y + t * rsp.rect.min.y,
-        ),
-    };
-
     let rounding = egui::CornerRadius::same(3);
+
+    // Draw background
     painter.rect_filled(
-        egui::Rect::from_min_max(
-            egui::pos2(rsp.rect.min.x, top_pos),
-            egui::pos2(right_pos, rsp.rect.max.y),
-        ),
+        rsp.rect,
         rounding,
-        cur_color,
+        ui.style().visuals.extreme_bg_color,
     );
+
+    // Draw filled segments based on level (no rounding on individual segments)
+    match layout {
+        NumDisplayLayout::Horizontal => {
+            let width = rsp.rect.width();
+            let min_x = rsp.rect.min.x;
+
+            // Green segment (0 to GREEN_END or t, whichever is smaller)
+            if t > 0.0 {
+                let green_width = (t.min(GREEN_END) * width).max(0.0);
+                if green_width > 0.0 {
+                    painter.rect_filled(
+                        egui::Rect::from_min_max(
+                            rsp.rect.min,
+                            egui::pos2(min_x + green_width, rsp.rect.max.y),
+                        ),
+                        egui::CornerRadius::ZERO,
+                        green,
+                    );
+                }
+            }
+
+            // Orange segment (GREEN_END to ORANGE_END)
+            if t > GREEN_END {
+                let orange_start = GREEN_END * width;
+                let orange_width = ((t.min(ORANGE_END) - GREEN_END) * width).max(0.0);
+                if orange_width > 0.0 {
+                    painter.rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2(min_x + orange_start, rsp.rect.min.y),
+                            egui::pos2(min_x + orange_start + orange_width, rsp.rect.max.y),
+                        ),
+                        egui::CornerRadius::ZERO,
+                        orange,
+                    );
+                }
+            }
+
+            // Red segment (ORANGE_END to 1.0)
+            if t > ORANGE_END {
+                let red_start = ORANGE_END * width;
+                let red_width = ((t - ORANGE_END) * width).max(0.0);
+                if red_width > 0.0 {
+                    painter.rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2(min_x + red_start, rsp.rect.min.y),
+                            egui::pos2(min_x + red_start + red_width, rsp.rect.max.y),
+                        ),
+                        egui::CornerRadius::ZERO,
+                        red,
+                    );
+                }
+            }
+        }
+        NumDisplayLayout::Vertical => {
+            let height = rsp.rect.height();
+            let max_y = rsp.rect.max.y;
+
+            // Green segment (0 to GREEN_END or t, whichever is smaller)
+            if t > 0.0 {
+                let green_height = (t.min(GREEN_END) * height).max(0.0);
+                if green_height > 0.0 {
+                    painter.rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2(rsp.rect.min.x, max_y - green_height),
+                            rsp.rect.max,
+                        ),
+                        egui::CornerRadius::ZERO,
+                        green,
+                    );
+                }
+            }
+
+            // Orange segment (GREEN_END to ORANGE_END)
+            if t > GREEN_END {
+                let orange_start = GREEN_END * height;
+                let orange_height = ((t.min(ORANGE_END) - GREEN_END) * height).max(0.0);
+                if orange_height > 0.0 {
+                    painter.rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2(rsp.rect.min.x, max_y - orange_start - orange_height),
+                            egui::pos2(rsp.rect.max.x, max_y - orange_start),
+                        ),
+                        egui::CornerRadius::ZERO,
+                        orange,
+                    );
+                }
+            }
+
+            // Red segment (ORANGE_END to 1.0)
+            if t > ORANGE_END {
+                let red_start = ORANGE_END * height;
+                let red_height = ((t - ORANGE_END) * height).max(0.0);
+                if red_height > 0.0 {
+                    painter.rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2(rsp.rect.min.x, max_y - red_start - red_height),
+                            egui::pos2(rsp.rect.max.x, max_y - red_start),
+                        ),
+                        egui::CornerRadius::ZERO,
+                        red,
+                    );
+                }
+            }
+        }
+    }
+
+    // Draw clip hold indicator at the top
+    if clip_hold {
+        let clip_rect = match layout {
+            NumDisplayLayout::Horizontal => egui::Rect::from_min_max(
+                egui::pos2(rsp.rect.max.x - 4.0, rsp.rect.min.y),
+                egui::pos2(rsp.rect.max.x, rsp.rect.max.y),
+            ),
+            NumDisplayLayout::Vertical => egui::Rect::from_min_max(
+                rsp.rect.min,
+                egui::pos2(rsp.rect.max.x, rsp.rect.min.y + 4.0),
+            ),
+        };
+        painter.rect_filled(clip_rect, rounding, red);
+    }
+
+    // Draw border
     painter.rect_stroke(
         rsp.rect,
         rounding,
