@@ -14,7 +14,7 @@ All notable changes to this project will be documented in this file.
 - **Keyboard shortcuts**
   - CMD-R / CTRL-R to reload DSP script
   - Space bar to toggle audio playback
-- **Parameter ordering** via `[order:N]` metadata in Faust code
+- **Parameter ordering** via `[N]` metadata in Faust code (standard Faust syntax)
 - **Log/exp scale support** for sliders and bargraphs
 - **dB unit detection** for automatic logarithmic scaling
 - **Value tooltips** with fade animation on parameter hover
@@ -28,7 +28,7 @@ All notable changes to this project will be documented in this file.
 
 - **Mono effect DSP loading** - effects now process audio input correctly instead of being treated as voice generators
 - **Race condition in preset loading** - preset values now survive DSP reload
-- **UI parameter sorting** - proper ordering with `[order:N]` metadata support
+- **UI parameter sorting** - proper ordering with `[N]` metadata support
 
 ### Changed
 

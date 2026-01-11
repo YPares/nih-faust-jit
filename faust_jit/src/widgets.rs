@@ -412,26 +412,17 @@ extern "C" fn rs_declare_widget(
         }
     };
 
-    // If metadata is empty, try to extract it from the label itself
-    // (Faust sometimes puts it there, e.g. "Label [order:1]")
+    // Extract order metadata from the label
+    // Standard Faust syntax: "[N]paramName" where N is the order number
     let mut md = builder.pending_metadata.drain(..).collect::<Vec<_>>();
-    if md.is_empty() {
-        if let Some(start) = label.find('[') {
-            if let Some(end) = label.rfind(']') {
-                let inner = &label[start + 1..end];
-                for part in inner.split("][") {
-                    if let Some(colon) = part.find(':') {
-                        let key = &part[..colon];
-                        let val = &part[colon + 1..];
-                        if key == "order" {
-                            if let Ok(o) = val.parse::<i32>() {
-                                md.push(MetadataElem::Order(o));
-                            }
-                        }
-                    }
-                }
-                label.truncate(start);
-                label = label.trim().to_string();
+
+    // Check for leading [N] order prefix (standard Faust syntax)
+    if label.starts_with('[') {
+        if let Some(end) = label.find(']') {
+            let inner = &label[1..end];
+            if let Ok(o) = inner.parse::<i32>() {
+                md.push(MetadataElem::Order(o));
+                label = label[end + 1..].to_string();
             }
         }
     }
@@ -492,7 +483,6 @@ extern "C" fn rs_declare_metadata(
             "1" => Some(ME::Hidden(true)),
             _ => None,
         },
-        "order" => value.parse().ok().map(ME::Order),
         _ => None,
     };
     if let Some(elem) = opt_elem {
