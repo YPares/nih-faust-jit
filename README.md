@@ -26,11 +26,28 @@ instruments but do not contain a `[nvoices:xxx]` metadata.
 
 ![screenshot](./_misc/screenshot.png)
 
+### Widget Features
+
 - DSP widgets are shown in a two-directional scrollable panel (you can also
   left-click on empty space and drag to pan around)
 - `v`/`h`/`tgroup`s are implemented as foldable containers
-- double-click on any slider's label to reset it to its default value
-- hover a bargraph to see its current value
+- Widget styles: sliders, knobs (286° arc with vertical drag), and LED displays
+- Log/exp scale support for sliders and bargraphs (automatic log scaling for dB units)
+- Meter state machine: bargraphs display green/orange/red colors with clip hold
+- Shift-drag for fine control (0.1x sensitivity)
+- Hover any widget to see its current value in a tooltip
+- Double-click on any slider/knob label to reset it to its default value
+
+### Parameter Management
+
+- Parameters are saved with your DAW project (plugin mode only)
+- Use `[order:N]` metadata in your DSP script to control parameter ordering in the GUI
+- Preset system: save, load, and delete presets per DSP script
+- "Edit DSP" button opens the current DSP file in your system's default editor
+
+### Playback Control (when audio file is loaded)
+
+- Space bar toggles audio playback
 
 ## Building
 
@@ -135,17 +152,12 @@ which wraps `nih_faust_jit_standalone` so it can use either the ALSA or Jack bac
   are just summed together. The plugin exposes a Gain parameter to the host.
   Don't forget to use it if your instrument script doesn't perform some volume
   reduction already.
-- Parameters changed via the GUI widgets are not saved in the plugin's state.
-  They will return to the default value they have in the script when the
-  plugin is reloaded.
 - Keyboard input is not supported (you cannot directly type a value in numeric entry).
   This comes from [a bug in baseview](https://github.com/RustAudio/baseview/issues/152).
 
 ## Faust features not yet supported
 
 - Soundfiles
-- Some style (`knob` and `led`) and scale (`exp` for sliders/bargraphs, and
-  `log` for bargraphs) metadata are not taken into account in the GUI
 
 ## Crates
 
