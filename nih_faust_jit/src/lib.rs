@@ -38,6 +38,8 @@ pub struct NihFaustJit {
     audio_file_player: Arc<RwLock<audio_file::AudioFilePlayer>>,
     playback_state: Arc<audio_file::PlaybackState>,
     debug_mode: bool,
+    /// The last known values of parameters (for change logging)
+    last_param_values: std::sync::Mutex<HashMap<String, f32>>,
 }
 
 #[derive(Params)]
@@ -184,6 +186,7 @@ impl Default for NihFaustJit {
             ))),
             playback_state,
             debug_mode: std::env::var("NIH_FAUST_JIT_DEBUG").is_ok(),
+            last_param_values: std::sync::Mutex::new(HashMap::new()),
         }
     }
 }
@@ -428,20 +431,22 @@ impl Plugin for NihFaustJit {
         let count = PROCESS_COUNT.fetch_add(1, Ordering::Relaxed);
 
         // Log every ~1 second (assuming 44100 Hz, 512 sample blocks = ~86 blocks/sec)
-        if self.debug_mode && count % 100 == 0 {
-            let dsp_status = match &*dsp_state_guard {
-                DspState::Loaded(dsp) => format!("Loaded({} in, {} out)", dsp.info.num_inputs, dsp.info.num_outputs),
-                DspState::NoDspScript => "NoDspScript".to_string(),
-                DspState::Failed(e) => format!("Failed: {}", e),
-            };
-            log!(Level::Info, "process #{}: audio_filled={}, dsp={}", count, audio_file_filled, dsp_status);
-            
+        if self.debug_mode {
             let params = self.params.faust_param_values.read().unwrap();
-            log!(Level::Info, "--- FAUST PARAMETERS ({}) ---", params.len());
-            for (path, val) in params.iter() {
-                log!(Level::Info, "  {} = {:.4}", path, val);
+            let mut last_values = self.last_param_values.lock().unwrap();
+
+            let mut changes = Vec::new();
+            for (path, &val) in params.iter() {
+                let prev = last_values.get(path).copied().unwrap_or(f32::NAN);
+                if (val - prev).abs() > 0.0001 {
+                    changes.push(format!("{}={:.4}", path, val));
+                    last_values.insert(path.clone(), val);
+                }
             }
-            log!(Level::Info, "------------------------------");
+
+            if !changes.is_empty() {
+                log!(Level::Info, "PARAM CHANGES: {}", changes.join(", "));
+            }
         }
 
         if let DspState::Loaded(dsp) = &*dsp_state_guard {
