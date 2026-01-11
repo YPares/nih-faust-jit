@@ -82,6 +82,12 @@ pub(crate) fn create_editor(
         |_, _| {},
         move |egui_ctx, _param_setter, ed_state| {
             if arcs.nih_egui_state.is_open() {
+                // Handle space bar for play/pause toggle
+                if egui_ctx.input(|i| i.key_pressed(egui::Key::Space)) {
+                    let playing = arcs.playback_state.playing.load(Ordering::Relaxed);
+                    arcs.playback_state.playing.store(!playing, Ordering::Relaxed);
+                }
+
                 // Check for pending file dialog results
                 check_pending_dialogs(&arcs, &async_executor, ed_state);
 
