@@ -92,6 +92,14 @@ pub(crate) fn create_editor(
                     arcs.playback_state.playing.store(!playing, Ordering::Relaxed);
                 }
 
+                // Handle CMD-R (macOS) or CTRL-R (other platforms) for DSP reload
+                let reload_shortcut = egui_ctx.input(|i| {
+                    i.key_pressed(egui::Key::R) && (i.modifiers.command || i.modifiers.ctrl)
+                });
+                if reload_shortcut && arcs.selected_paths.read().unwrap().dsp_script.is_some() {
+                    async_executor.execute_background(crate::Tasks::ReloadDsp);
+                }
+
                 // Check for pending file dialog results
                 check_pending_dialogs(&arcs, &async_executor, ed_state);
 
