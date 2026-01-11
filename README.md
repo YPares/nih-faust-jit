@@ -36,33 +36,31 @@ instruments but do not contain a `[nvoices:xxx]` metadata.
 
 First install [Rust](https://rustup.rs/) and [Faust](https://faust.grame.fr/downloads/).
 
-For now, Faust paths need to be provided through environment variables at build
-time. The **build time** environment variables are:
+### Quick Start
 
-- `FAUST_LIB`: which `libfaustXXX` to link with. By default it statically links
-  with `libfaustwithllvm` in order to generate a self-contained plugin (which is
-  more convenient if you are on Windows, as else you would need extra setup so
-  the plugin can find Faust and llvm DLLs at runtime). Just set it to `"faust"`
-  if you are on OSX or Linux and want to dynamically link with a regular system
-  installation of Faust and llvm (dynamic linking is cargo's default, and
-  shouldn't be a problem there)
-- `FAUST_LIB_PATH`: where to look for the faust static/dynamic library
-- `FAUST_HEADERS_PATH`: where to look for the Faust C/CPP headers
-- `DSP_LIBS_PATH`: where the plugin should look by default for the [Faust DSP
-  libraries](https://faustlibraries.grame.fr/), so your script can import e.g.
-  `"stdfaust.lib"`. This can then be overriden at runtime with the plugin's GUI
-- `LLVM_CACHE_FOLDER`: where to cache the llvm bytecode of the scripts, for
-  shorter reload times. This variable must be set, but can be an empty string if
-  you do not want to use caching. This folder will be created if it doesn't
-  exist, so you can just delete it to flush the cache. **Caching is based only
-  on the contents of the script itself, not on what it may import**.
+The default configuration in `.cargo/config.toml` is set up for **macOS with Homebrew**. If you've installed Faust via `brew install faust`, you can build immediately:
 
-You can set these env vars via command line, or edit the `.cargo/config.toml`
-before building. You may need to run `cargo clean` after changing them so new
-values are taken into account. Check `.github/workflows/rust.yml` to see e.g.
-how these are overriden for building on Ubuntu.
+```shell
+cargo run --release
+```
 
-Then, you can compile and package the VST3 and CLAP plugins with:
+For other platforms, edit `.cargo/config.toml` and uncomment the appropriate section for your platform (Windows or Ubuntu), then run `cargo clean` before building.
+
+### Environment Variables
+
+Faust paths are configured through environment variables at build time:
+
+- `FAUST_LIB`: which library to link with. Use `"faust"` for dynamic linking (macOS/Linux) or `"static=libfaustwithllvm"` for static linking (Windows)
+- `FAUST_LIB_PATH`: path to the Faust library directory
+- `FAUST_HEADERS_PATH`: path to the Faust C/C++ headers
+- `DSP_LIBS_PATH`: default path to [Faust DSP libraries](https://faustlibraries.grame.fr/) (can be overridden at runtime via GUI)
+- `LLVM_CACHE_FOLDER`: path to cache LLVM bytecode for faster reloads (can be empty to disable)
+
+Platform-specific defaults are provided in `.cargo/config.toml`. After changing these values, run `cargo clean` to ensure they take effect.
+
+### Building Plugins
+
+To compile and package the VST3 and CLAP plugins:
 
 ```shell
 cargo xtask bundle nih_faust_jit --release
