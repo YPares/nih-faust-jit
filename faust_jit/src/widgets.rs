@@ -336,7 +336,10 @@ impl DspWidgetsBuilder {
             }
 
             let mut widget = match decl.typ {
-                W::CLOSE_BOX => return,
+                W::CLOSE_BOX => {
+                    cur_level.sort_by_key(|w| w.order());
+                    return;
+                }
                 W::TAB_BOX | W::HORIZONTAL_BOX | W::VERTICAL_BOX => DspWidget::Box {
                     layout: BoxLayout::from_decl_type(decl.typ),
                     label,

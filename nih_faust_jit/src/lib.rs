@@ -414,7 +414,7 @@ impl Plugin for NihFaustJit {
         process_ctx: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
         // Audio file playback: fill input buffer from loaded audio file
-        let audio_file_filled = if let Ok(player) = self.audio_file_player.try_read() {
+        let _audio_file_filled = if let Ok(player) = self.audio_file_player.try_read() {
             if let Some(audio) = player.get_audio_for_playback() {
                 audio_file::fill_buffer_from_audio(&audio, &self.playback_state, buffer.as_slice())
             } else {
