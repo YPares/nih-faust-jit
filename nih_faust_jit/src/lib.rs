@@ -327,6 +327,7 @@ impl Plugin for NihFaustJit {
                 }
             }
             Tasks::ReloadDsp => {
+                log!(Level::Debug, "Reloading DSP...");
                 let sample_rate = sample_rate_arc.load(Ordering::Relaxed);
                 let selected_paths = selected_paths_arc.read().unwrap();
                 let dsp_nvoices = *dsp_nvoices_arc.read().unwrap();
