@@ -123,8 +123,11 @@ fn drag_sensitivity(ui: &egui::Ui) -> f32 {
     }
 }
 
-/// Full range in pixels for drag (from faustVST: 160px = full range)
+///// Full range in pixels for drag (from faustVST: 160px = full range)
 const DRAG_FULL_RANGE_PX: f32 = 160.0;
+
+/// Full range in scroll units (about 10 scroll notches for full range)
+const SCROLL_FULL_RANGE: f32 = 1200.0;
 
 // ============================================================================
 // Arc Drawing Helper
@@ -470,18 +473,33 @@ fn faust_widgets_ui_rec(ui: &mut egui::Ui, widgets: &mut [DspWidget<&mut f32>], 
                                 **zone = (**zone + change).clamp(*min, *max);
                             }
 
+                            // Handle scroll wheel (when hovering)
+                            let mut scrolling = false;
+                            if response.hovered() {
+                                let scroll_delta = ui.input(|i| i.raw_scroll_delta);
+                                if scroll_delta.y != 0.0 {
+                                    scrolling = true;
+                                    let sensitivity = drag_sensitivity(ui);
+                                    let range = *max - *min;
+                                    // Scale scroll: ~120 units per notch on most mice
+                                    let change =
+                                        (scroll_delta.y * sensitivity * range) / SCROLL_FULL_RANGE;
+                                    **zone = (**zone + change).clamp(*min, *max);
+                                }
+                            }
+
                             // Double-click to reset
                             if response.double_clicked() {
                                 **zone = *init;
                             }
 
-                            // Show value tooltip
+                            // Show value tooltip (on drag or scroll)
                             show_value_tooltip(
                                 ui,
                                 knob_id,
                                 **zone,
                                 unit.as_deref(),
-                                response.dragged(),
+                                response.dragged() || scrolling,
                                 response.rect,
                             );
 

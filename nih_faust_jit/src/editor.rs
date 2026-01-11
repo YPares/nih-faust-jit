@@ -112,9 +112,12 @@ pub(crate) fn create_editor(
 
                 // Central panel (plugin's GUI):
                 egui::CentralPanel::default().show(egui_ctx, |ui| {
-                    egui::ScrollArea::both().auto_shrink([false, false]).show(
-                        ui,
-                        |ui| match &*arcs.dsp_state.read().unwrap() {
+                    egui::ScrollArea::both()
+                        .auto_shrink([false, false])
+                        .scroll_bar_visibility(
+                            egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                        )
+                        .show(ui, |ui| match &*arcs.dsp_state.read().unwrap() {
                             DspState::NoDspScript => {
                                 ui.label("-- No DSP --");
                             }
@@ -144,8 +147,7 @@ pub(crate) fn create_editor(
                                     })
                                 });
                             }
-                        },
-                    );
+                        });
                 });
             }
         },
